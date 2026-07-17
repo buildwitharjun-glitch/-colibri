@@ -80,6 +80,7 @@ static inline int compat_open_direct(const char *path){
 #endif
 #include <windows.h>
 #include <io.h>
+#include <direct.h>
 #include <process.h>
 #include <malloc.h>
 #include <fcntl.h>
