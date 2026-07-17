@@ -176,12 +176,18 @@ cd c && ./setup.sh                        # checks gcc/OpenMP, builds, self-test
 COLI_MODEL=/nvme/glm52_i4 ./coli chat     # RAM budget, cache and MTP auto-detected
 COLI_MODEL=/nvme/glm52_i4 ./coli plan     # inspect the planned VRAM/RAM/disk placement
 COLI_MODEL=/nvme/glm52_i4 ./coli doctor   # read-only readiness check
+./coli ramdisk --model /nvme/glm52_i4     # Linux NUMA/tmpfs staging and managed engines
 ./coli web  --model /nvme/glm52_i4        # API + web dashboard on one port
 ./coli serve --model /nvme/glm52_i4       # OpenAI-compatible API only
 ```
 
-The engine at runtime is pure C — python is only used by the one-time converter
-and the optional API gateway.
+The engine runtime remains pure C. Python is used by the standard-library CLI,
+one-time converter, optional API gateway, and RAM-disk control plane.
+
+`coli ramdisk` can stage the full model or profile-selected shard closures into
+THP-enabled tmpfs, launch one interleaved engine or NUMA-bound node replicas, and
+benchmark persistent SSD/slab/direct-map paths. It keeps KV and usage state on an
+absolute SSD-backed XDG state path and never changes global swap or HugeTLB state.
 
 ### 3. Go deeper
 
@@ -195,6 +201,7 @@ and the optional API gateway.
 | OpenAI-compatible API, KV slots, web dashboard | [docs/api.md](docs/api.md) |
 | Grammar-forced drafts (structured output) | [docs/grammar-draft.md](docs/grammar-draft.md) |
 | Environment variable inventory | [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) |
+| CLI flags and RAM-disk lifecycle commands | [docs/SETTINGS.md](docs/SETTINGS.md) |
 
 ## Supporting the project
 
