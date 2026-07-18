@@ -24,10 +24,18 @@
 #include <math.h>
 #include <time.h>
 #include <limits.h>
+#include <stdint.h>
 #include <pthread.h>                              /* thread I/O del PILOTA */
 #include <stdatomic.h>                            /* PIPE ready-flags/job queue + PILOT_REAL cross-layer handshake */
 #include <sched.h>                                /* sched_yield: PIPE spin / PILOT barrier */
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#endif
 #if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
 #include <sys/select.h>                             /* select() serve-loop polling (#68); not on native MinGW */
 #endif
@@ -205,6 +213,23 @@ typedef struct {
     uint64_t ld_mtp, ld_main;                    /* expert_load per tipo layer (MTP int8 vs main int4) */
     uint64_t bytes_mtp, bytes_main;              /* byte letti da disco per tipo layer */
 } Model;
+
+/* LOCAL CLUSTER: the coordinator stays in this process (token loop, KV cache,
+ * router).  Routed expert blocks are optionally sent to persistent workers over
+ * a small binary protocol.  Keeping this state outside Model makes cluster mode
+ * orthogonal to model placement and preserves the single-box path byte-for-byte. */
+#if !defined(_WIN32)
+typedef struct { int fd; char host[128]; int port, first, last; } ClusterWorker;
+static ClusterWorker g_cluster_workers[16];
+static int g_cluster_n;
+static uint64_t g_cluster_calls, g_cluster_experts, g_cluster_rows;
+static ClusterWorker g_dense_workers[16];
+static int g_dense_n;
+static int g_dense_mlp_worker;
+static int g_dense_worker_first, g_dense_worker_last;
+static int cluster_dense_owner(int layer);
+static int dense_worker_run(const char *snap,int port,int first,int last,int cap,int ebits,int dbits);
+#endif
 
 static void usage_save(Model *m);        /* cache che impara: definita accanto a stats_dump */
 static void tiers_emit(Model *m);
@@ -1408,9 +1433,11 @@ static void model_init(Model *m, const char *snap, int cap, int ebits, int dbits
     /* embed e lm_head sono il confine I/O: tenerli ad alta precisione (come i quant dynamic
      * reali). A bf16 ~1.9GB su GLM reale: trascurabile. dbits>=8 -> qui f32; piu' basso -> dbits. */
     int io_bits = dbits>=8 ? 16 : dbits;
-    m->embed   = qt_load(m,"model.embed_tokens.weight", c->vocab, D, io_bits);
-    m->lm_head = qt_load(m,"lm_head.weight", c->vocab, D, io_bits);
-    m->final_norm = ld(m,"model.norm.weight");
+    if(!g_dense_mlp_worker){
+        m->embed   = qt_load(m,"model.embed_tokens.weight", c->vocab, D, io_bits);
+        m->lm_head = qt_load(m,"lm_head.weight", c->vocab, D, io_bits);
+        m->final_norm = ld(m,"model.norm.weight");
+    }
     m->L=calloc(c->n_layers,sizeof(Layer));
     int NR=c->n_layers+1;                        /* +1: riga del layer MTP */
     m->ecap=cap; m->ecache=calloc(NR,sizeof(ESlot*)); m->ecn=calloc(NR,sizeof(int));
@@ -1424,6 +1451,16 @@ static void model_init(Model *m, const char *snap, int cap, int ebits, int dbits
     m->kv_start=m->kv->kv_start=calloc(NR,sizeof(int));
     for(int i=0;i<c->n_layers;i++){
         Layer *l=&m->L[i];
+        if(g_dense_mlp_worker){
+            if(i<g_dense_worker_first||i>g_dense_worker_last||i>=c->first_dense) continue;
+            l->sparse=0;
+            #define PW(s) (snprintf(nm,sizeof(nm),"model.layers.%d." s,i),nm)
+            l->gate_proj=qt_load(m,PW("mlp.gate_proj.weight"),c->dense_inter,D,dbits);
+            l->up_proj=qt_load(m,PW("mlp.up_proj.weight"),c->dense_inter,D,dbits);
+            l->down_proj=qt_load(m,PW("mlp.down_proj.weight"),D,c->dense_inter,dbits);
+            #undef PW
+            continue;
+        }
         #define P(s) (snprintf(nm,sizeof(nm),"model.layers.%d." s,i),nm)
         l->in_ln=ld(m,P("input_layernorm.weight"));
         l->post_ln=ld(m,P("post_attention_layernorm.weight"));
@@ -1443,11 +1480,11 @@ static void model_init(Model *m, const char *snap, int cap, int ebits, int dbits
             layer_cuda_shard_kvb(l,H,c->qk_nope,c->v_head);
 #endif
         l->sparse = (i >= c->first_dense);
-        if(!l->sparse){
+        if(!l->sparse && (i>=c->first_dense || cluster_dense_owner(i)<0)){
             l->gate_proj = qt_load(m,P("mlp.gate_proj.weight"), c->dense_inter, D, dbits);
             l->up_proj   = qt_load(m,P("mlp.up_proj.weight"),   c->dense_inter, D, dbits);
             l->down_proj = qt_load(m,P("mlp.down_proj.weight"), D, c->dense_inter, dbits);
-        } else {
+        } else if(l->sparse) {
             l->router=ld(m,P("mlp.gate.weight"));
             l->router_bias=ld(m,P("mlp.gate.e_score_correction_bias"));
             int sI=c->moe_inter*c->n_shared;
@@ -1477,7 +1514,7 @@ static void model_init(Model *m, const char *snap, int cap, int ebits, int dbits
             "self_attn.kv_b_proj.weight","self_attn.o_proj.weight","mlp.gate.weight",
             "mlp.shared_experts.gate_proj.weight","mlp.shared_experts.down_proj.weight",
             "mlp.experts.0.gate_proj.weight","mlp.experts.255.down_proj.weight"};
-        char mn[256]; m->has_mtp=1;
+        char mn[256]; m->has_mtp=g_dense_mlp_worker?0:1;
         for(unsigned q=0;q<sizeof(req)/sizeof(req[0]);q++){
             snprintf(mn,sizeof(mn),"model.layers.%d.%s",c->n_layers,req[q]);
             if(!st_has(&m->S,mn)){ m->has_mtp=0; break; }
@@ -1517,7 +1554,7 @@ static void model_init(Model *m, const char *snap, int cap, int ebits, int dbits
     /* DSA lightning indexer: attivo SOLO se i pesi (conversione --indexer) ci sono per
      * TUTTI i layer full. Auto-rilevamento come per MTP: niente flag, niente passi extra. */
     {
-        m->has_dsa = (c->index_topk>0 && c->index_nh>0 && c->index_hd>0 && c->index_hd<=256);
+        m->has_dsa = (!g_dense_mlp_worker && c->index_topk>0 && c->index_nh>0 && c->index_hd>0 && c->index_hd<=256);
         char inm[300];
         for(int i=0;i<c->n_layers && m->has_dsa;i++){
             if(!c->idx_type[i]) continue;
@@ -1813,6 +1850,220 @@ static int expert_load(Model *m, int layer, int eid, ESlot *s, int fatal){
     }
     s->eid=eid; return 0;
 }
+
+#if !defined(_WIN32)
+/* Expert data-plane protocol.  All consumers are little-endian Macs/Linux
+ * machines, so activations remain raw IEEE-754 floats; integer headers are
+ * network order.  A request is one layer's batch-union, which amortizes the
+ * socket round trip across every expert selected by the current forward. */
+#define COLI_CLUSTER_MAGIC "COLIEX01"
+#define COLI_CLUSTER_VERSION 1u
+static int cluster_io(int fd, void *buf, size_t n, int write_mode){
+    char *p=(char*)buf;
+    while(n){
+        ssize_t r=write_mode?send(fd,p,n,0):recv(fd,p,n,MSG_WAITALL);
+        if(r<=0){ if(r<0&&errno==EINTR) continue; return -1; }
+        p+=r; n-=(size_t)r;
+    }
+    return 0;
+}
+static int cluster_u32(int fd, uint32_t *v, int write_mode){
+    uint32_t x=write_mode?htonl(*v):0;
+    if(cluster_io(fd,write_mode?(void*)&x:(void*)v,sizeof(x),write_mode)) return -1;
+    if(!write_mode) *v=ntohl(*v);
+    return 0;
+}
+static int cluster_connect_one(const char *spec, ClusterWorker *out){
+    char copy[256]; strncpy(copy,spec,sizeof(copy)-1); copy[sizeof(copy)-1]=0;
+    char *colon=strrchr(copy,':'); if(!colon||colon==copy||!colon[1]) return -1;
+    *colon=0; int port=atoi(colon+1); if(port<1||port>65535) return -1;
+    char portbuf[16]; snprintf(portbuf,sizeof(portbuf),"%d",port);
+    struct addrinfo hint={0},*ai=NULL; hint.ai_socktype=SOCK_STREAM;
+    if(getaddrinfo(copy,portbuf,&hint,&ai)!=0) return -1;
+    int fd=-1;
+    for(struct addrinfo *p=ai;p;p=p->ai_next){
+        fd=socket(p->ai_family,p->ai_socktype,p->ai_protocol);
+        if(fd<0) continue;
+        if(connect(fd,p->ai_addr,p->ai_addrlen)==0) break;
+        close(fd); fd=-1;
+    }
+    freeaddrinfo(ai); if(fd<0) return -1;
+    out->fd=fd; strncpy(out->host,copy,sizeof(out->host)-1); out->host[sizeof(out->host)-1]=0;
+    out->port=port; return 0;
+}
+static void cluster_close_all(void){
+    for(int i=0;i<g_cluster_n;i++) if(g_cluster_workers[i].fd>=0) close(g_cluster_workers[i].fd);
+    g_cluster_n=0;
+}
+static void cluster_init(void){
+    const char *list=getenv("CLUSTER_WORKERS");
+    if(!list||!*list) return;
+    char *copy=strdup(list),*save=NULL;
+    for(char *tok=strtok_r(copy,",",&save);tok&&g_cluster_n<16;tok=strtok_r(NULL,",",&save)){
+        while(*tok==' '||*tok=='\t') tok++;
+        if(cluster_connect_one(tok,&g_cluster_workers[g_cluster_n])) g_cluster_n++;
+        else fprintf(stderr,"[CLUSTER] cannot connect to expert worker %s\n",tok);
+    }
+    free(copy);
+    if(g_cluster_n<1){ fprintf(stderr,"[CLUSTER] no expert workers reachable\n"); exit(1); }
+    fprintf(stderr,"[CLUSTER] coordinator connected to %d expert worker(s)\n",g_cluster_n);
+}
+static int cluster_dense_owner(int layer){
+    for(int i=0;i<g_dense_n;i++) if(layer>=g_dense_workers[i].first&&layer<=g_dense_workers[i].last) return i;
+    return -1;
+}
+/* DENSE_SHARDS=host:port:first:last,... is deliberately static in this first
+ * pipeline. A worker owns a contiguous range of dense MLP layers; attention
+ * and its KV state remain on the coordinator until the activation seam is
+ * proven. This removes the largest easy-to-isolate resident tensors without
+ * inventing distributed KV semantics prematurely. */
+static void cluster_dense_init(void){
+    const char *list=getenv("DENSE_SHARDS"); if(!list||!*list) return;
+    char *copy=strdup(list),*save=NULL;
+    for(char *tok=strtok_r(copy,",",&save);tok&&g_dense_n<16;tok=strtok_r(NULL,",",&save)){
+        char spec[256]; strncpy(spec,tok,sizeof(spec)-1); spec[sizeof(spec)-1]=0;
+        char *last=strrchr(spec,':'); if(!last) continue; int end=atoi(last+1); *last=0;
+        char *firstp=strrchr(spec,':'); if(!firstp) continue; int first=atoi(firstp+1); *firstp=0;
+        char *portp=strrchr(spec,':'); if(!portp) continue; int eport=atoi(portp+1); *portp=0;
+        char joined[256]; snprintf(joined,sizeof(joined),"%s:%d",spec,eport);
+        if(first<0||end<first||eport<1||eport>65535||cluster_connect_one(joined,&g_dense_workers[g_dense_n])) continue;
+        g_dense_workers[g_dense_n].first=first; g_dense_workers[g_dense_n].last=end; g_dense_n++;
+    }
+    free(copy);
+    if(!g_dense_n){ fprintf(stderr,"[DENSE] no dense shard workers reachable\n"); exit(1); }
+    fprintf(stderr,"[DENSE] activation pipeline connected to %d shard(s)\n",g_dense_n);
+}
+static void cluster_dense_close(void){
+    for(int i=0;i<g_dense_n;i++) if(g_dense_workers[i].fd>=0) close(g_dense_workers[i].fd);
+    g_dense_n=0;
+}
+static void cluster_dense_mlp(Model *m,int layer,const float *input,int S,float *output){
+    int wi=cluster_dense_owner(layer); if(wi<0){ fprintf(stderr,"[DENSE] no owner for layer %d\n",layer); exit(1); }
+    ClusterWorker *w=&g_dense_workers[wi]; uint32_t v; char magic[8]; int D=m->c.hidden,I=m->c.dense_inter;
+    if(cluster_io(w->fd,(void*)"COLIDN01",8,1)) goto fail;
+    v=1; if(cluster_u32(w->fd,&v,1)) goto fail; v=(uint32_t)layer; if(cluster_u32(w->fd,&v,1)) goto fail;
+    v=(uint32_t)D; if(cluster_u32(w->fd,&v,1)) goto fail; v=(uint32_t)I; if(cluster_u32(w->fd,&v,1)) goto fail;
+    v=(uint32_t)S; if(cluster_u32(w->fd,&v,1)) goto fail;
+    if(cluster_io(w->fd,(void*)input,(size_t)S*D*sizeof(float),1)) goto fail;
+    if(cluster_io(w->fd,magic,8,0)||memcmp(magic,"COLIDN01",8)) goto fail;
+    if(cluster_u32(w->fd,&v,0)||v!=1) goto fail;
+    if(cluster_u32(w->fd,&v,0)||v!=0) goto fail;
+    if(cluster_u32(w->fd,&v,0)||v!=(uint32_t)S) goto fail;
+    if(cluster_io(w->fd,output,(size_t)S*D*sizeof(float),0)) goto fail;
+    return;
+fail:
+    fprintf(stderr,"[DENSE] shard %s:%d failed for layer %d\n",w->host,w->port,layer); exit(1);
+}
+typedef struct { int eid,nr; int *rows; float *weights,*inputs; } ClusterItem;
+static int cluster_item(const int *idxs,const float *ws,const int *keff,int K,int S,
+                        int eid,ClusterItem *it,int D,const float *x){
+    it->eid=eid; it->nr=0;
+    for(int s=0;s<S;s++) for(int k=0;k<keff[s];k++)
+        if(idxs[(int64_t)s*K+k]==eid){ it->nr++; break; }
+    if(!it->nr) return 0;
+    it->rows=malloc((size_t)it->nr*sizeof(int)); it->weights=malloc((size_t)it->nr*sizeof(float));
+    it->inputs=falloc((int64_t)it->nr*D); int r=0;
+    for(int s=0;s<S;s++) for(int k=0;k<keff[s];k++) if(idxs[(int64_t)s*K+k]==eid){
+        it->rows[r]=s; it->weights[r]=ws[(int64_t)s*K+k];
+        memcpy(it->inputs+(int64_t)r*D,x+(int64_t)s*D,(size_t)D*sizeof(float)); r++; break;
+    }
+    return 1;
+}
+static void cluster_item_free(ClusterItem *it){ free(it->rows); free(it->weights); free(it->inputs); memset(it,0,sizeof(*it)); }
+static void cluster_moe_batch(Model *m,int layer,float *x,int S,float *out,
+                              const int *idxs,const float *ws,const int *keff,int K,
+                              const int *uniq,int base,int nb){
+    int D=m->c.hidden;
+    for(int wi=0;wi<g_cluster_n;wi++){
+        ClusterItem items[64]; memset(items,0,sizeof(items)); int n=0;
+        for(int j=0;j<nb;j++){
+            int eid=uniq[base+j];
+            if((eid+layer)%g_cluster_n!=wi) continue;
+            if(n<64 && cluster_item(idxs,ws,keff,K,S,eid,&items[n],D,x)) n++;
+        }
+        if(!n) continue;
+        ClusterWorker *w=&g_cluster_workers[wi]; char magic[8]; uint32_t v;
+        if(cluster_io(w->fd,(void*)COLI_CLUSTER_MAGIC,8,1)) goto fail;
+        v=COLI_CLUSTER_VERSION; if(cluster_u32(w->fd,&v,1)) goto fail;
+        v=(uint32_t)layer; if(cluster_u32(w->fd,&v,1)) goto fail;
+        v=(uint32_t)D; if(cluster_u32(w->fd,&v,1)) goto fail;
+        v=(uint32_t)m->c.moe_inter; if(cluster_u32(w->fd,&v,1)) goto fail;
+        v=(uint32_t)n; if(cluster_u32(w->fd,&v,1)) goto fail;
+        for(int j=0;j<n;j++){
+            v=(uint32_t)items[j].eid; if(cluster_u32(w->fd,&v,1)) goto fail;
+            v=(uint32_t)items[j].nr; if(cluster_u32(w->fd,&v,1)) goto fail;
+            if(cluster_io(w->fd,items[j].inputs,(size_t)items[j].nr*D*sizeof(float),1)) goto fail;
+        }
+        if(cluster_io(w->fd,magic,8,0)) goto fail;
+        if(memcmp(magic,COLI_CLUSTER_MAGIC,8)) goto fail;
+        if(cluster_u32(w->fd,&v,0)||v!=COLI_CLUSTER_VERSION) goto fail;
+        if(cluster_u32(w->fd,&v,0)||v!=0) goto fail;
+        if(cluster_u32(w->fd,&v,0)||v!=(uint32_t)n) goto fail;
+        for(int j=0;j<n;j++){
+            uint32_t eid,nr; if(cluster_u32(w->fd,&eid,0)||cluster_u32(w->fd,&nr,0)) goto fail;
+            if(eid!= (uint32_t)items[j].eid || nr!=(uint32_t)items[j].nr) goto fail;
+            float *y=falloc((int64_t)nr*D);
+            if(cluster_io(w->fd,y,(size_t)nr*D*sizeof(float),0)){ free(y); goto fail; }
+            for(uint32_t r=0;r<nr;r++){ float *dst=out+(int64_t)items[j].rows[r]*D;
+                float wt=items[j].weights[r]; for(int d=0;d<D;d++) dst[d]+=wt*y[(int64_t)r*D+d]; }
+            free(y); g_cluster_rows+=(uint64_t)nr; g_cluster_experts++;
+        }
+        g_cluster_calls++;
+        for(int j=0;j<n;j++) cluster_item_free(&items[j]);
+        continue;
+fail:
+        for(int j=0;j<n;j++) cluster_item_free(&items[j]);
+        fprintf(stderr,"[CLUSTER] expert worker %s:%d failed during layer %d batch\n",w->host,w->port,layer);
+        exit(1);
+    }
+}
+
+typedef struct { int eid,nr; float *inputs; } ClusterRequestItem;
+static int cluster_worker_run(const char *snap,int port,int ebits,int dbits){
+    Model m; memset(&m,0,sizeof(m)); m.ebits=ebits; m.dbits=dbits; load_cfg(&m.c,snap); st_init(&m.S,snap);
+    int nr_layers=m.c.n_layers+1; ESlot *cache=calloc((size_t)nr_layers,sizeof(ESlot));
+    for(int i=0;i<nr_layers;i++) cache[i].eid=-1;
+    int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0){perror("cluster worker socket");return 1;}
+    int yes=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));
+    struct sockaddr_in addr={0}; addr.sin_family=AF_INET; addr.sin_addr.s_addr=htonl(INADDR_ANY); addr.sin_port=htons((uint16_t)port);
+    if(bind(fd,(struct sockaddr*)&addr,sizeof(addr))||listen(fd,4)){perror("cluster worker bind/listen");return 1;}
+    fprintf(stderr,"[CLUSTER] expert worker listening on 0.0.0.0:%d (disk-backed, cache=%d/layer)\n",port,nr_layers);
+    for(;;){
+        int cfd=accept(fd,NULL,NULL); if(cfd<0){if(errno==EINTR)continue;break;}
+        for(;;){
+            char magic[8]; uint32_t v,layer,D,I,n;
+            if(cluster_io(cfd,magic,8,0)) break;
+            if(memcmp(magic,COLI_CLUSTER_MAGIC,8)||cluster_u32(cfd,&v,0)||v!=COLI_CLUSTER_VERSION||
+               cluster_u32(cfd,&layer,0)||cluster_u32(cfd,&D,0)||cluster_u32(cfd,&I,0)||cluster_u32(cfd,&n,0)||
+               D!=(uint32_t)m.c.hidden||I!=(uint32_t)m.c.moe_inter||layer>=(uint32_t)nr_layers||n>64){ close(cfd); cfd=-1; break; }
+            ClusterRequestItem *items=calloc(n,sizeof(*items)); int bad=0;
+            for(uint32_t j=0;j<n;j++){
+                uint32_t eid,nr; if(cluster_u32(cfd,&eid,0)||cluster_u32(cfd,&nr,0)||eid>=(uint32_t)m.c.n_experts||nr>65536){bad=1;break;}
+                items[j].eid=(int)eid; items[j].nr=(int)nr; items[j].inputs=falloc((int64_t)nr*D);
+                if(cluster_io(cfd,items[j].inputs,(size_t)nr*D*sizeof(float),0)){bad=1;break;}
+            }
+            if(bad){ for(uint32_t j=0;j<n;j++)free(items[j].inputs);free(items);close(cfd);cfd=-1;break; }
+            v=COLI_CLUSTER_VERSION; if(cluster_io(cfd,(void*)COLI_CLUSTER_MAGIC,8,1)||cluster_u32(cfd,&v,1)) break;
+            v=0; if(cluster_u32(cfd,&v,1)) break; v=n; if(cluster_u32(cfd,&v,1)) break;
+            ESlot *slot=&cache[layer];
+            for(uint32_t j=0;j<n;j++){
+                if(slot->eid!=items[j].eid && expert_load(&m,(int)layer,items[j].eid,slot,1)){bad=1;break;}
+                int rows=items[j].nr; float *g=falloc((int64_t)rows*I),*u=falloc((int64_t)rows*I),*y=falloc((int64_t)rows*D);
+                expert_gate_up(g,u,items[j].inputs,&slot->g,&slot->u,rows);
+                for(int64_t z=0;z<(int64_t)rows*I;z++)g[z]=siluf(g[z])*u[z];
+                matmul_qt(y,g,&slot->d,rows);
+                v=(uint32_t)items[j].eid; if(cluster_u32(cfd,&v,1)){bad=1;free(g);free(u);free(y);break;}
+                v=(uint32_t)rows; if(cluster_u32(cfd,&v,1)||cluster_io(cfd,y,(size_t)rows*D*sizeof(float),1)){bad=1;free(g);free(u);free(y);break;}
+                free(g);free(u);free(y);
+            }
+            for(uint32_t j=0;j<n;j++)free(items[j].inputs);free(items);
+            if(bad)break;
+        }
+        if(cfd>=0)close(cfd);
+    }
+    close(fd); return 0;
+}
+#endif
 
 #ifdef __linux__
 /* io_uring expert batches.  One owner prepares all reads for a block, submits
@@ -2935,6 +3186,14 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out, int 
     int shared_on_gpu=0; (void)shared_on_gpu;   /* set by the Metal path when Phase E was fused */
     for(int base=0;base<nu;base+=64){
         int nb = nu-base<64 ? nu-base : 64;
+#if !defined(_WIN32)
+        if(g_cluster_n){
+            /* The coordinator already did routing and built `uniq`; the worker
+             * receives only activation rows, never router state or model history. */
+            cluster_moe_batch(m,layer,x,S,out,idxs,ws,keff,K,uniq,base,nb);
+            continue;
+        }
+#endif
         ESlot *use[64]; int missk[64]; int qof[64]; int nmiss=0;
         for(int j=0;j<nb;j++){ int eid=uniq[base+j]; use[j]=NULL; qof[j]=-1;
             ESlot *P=m->pin[layer];
@@ -3211,6 +3470,41 @@ static void dense_mlp(Layer *l, float *x, int S, int D, int I, float *out){
     matmul_qt(out, g, &l->down_proj, S);
     free(g); free(u);
 }
+
+#if !defined(_WIN32)
+static int dense_worker_run(const char *snap,int port,int first,int last,int cap,int ebits,int dbits){
+    g_dense_mlp_worker=1; g_dense_worker_first=first; g_dense_worker_last=last;
+    Model m; double t0=now_s(); model_init(&m,snap,cap,ebits,dbits);
+    int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0){perror("dense worker socket");return 1;}
+    int yes=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));
+    struct sockaddr_in addr={0}; addr.sin_family=AF_INET; addr.sin_addr.s_addr=htonl(INADDR_ANY); addr.sin_port=htons((uint16_t)port);
+    if(bind(fd,(struct sockaddr*)&addr,sizeof(addr))||listen(fd,4)){perror("dense worker bind/listen");return 1;}
+    fprintf(stderr,"[DENSE] worker listening on 0.0.0.0:%d · layers %d-%d · loaded %.2f MB in %.2fs\n",
+            port,first,last,m.resident_bytes/(1024.0*1024.0),now_s()-t0);
+    for(;;){
+        int cfd=accept(fd,NULL,NULL); if(cfd<0){if(errno==EINTR)continue;break;}
+        for(;;){
+            char magic[8]; uint32_t v,layer,D,I,S;
+            if(cluster_io(cfd,magic,8,0)) break;
+            if(memcmp(magic,"COLIDN01",8)||cluster_u32(cfd,&v,0)||v!=1||
+               cluster_u32(cfd,&layer,0)||cluster_u32(cfd,&D,0)||cluster_u32(cfd,&I,0)||cluster_u32(cfd,&S,0)||
+               layer>=(uint32_t)m.c.n_layers||layer<(uint32_t)first||layer>(uint32_t)last||layer>=(uint32_t)m.c.first_dense||
+               D!=(uint32_t)m.c.hidden||I!=(uint32_t)m.c.dense_inter||S<1||S>4096){
+                close(cfd); cfd=-1; break;
+            }
+            float *input=falloc((int64_t)S*D),*output=falloc((int64_t)S*D);
+            if(cluster_io(cfd,input,(size_t)S*D*sizeof(float),0)){free(input);free(output);break;}
+            dense_mlp(&m.L[layer],input,S,D,I,output);
+            v=1; if(cluster_io(cfd,(void*)"COLIDN01",8,1)||cluster_u32(cfd,&v,1)){free(input);free(output);break;}
+            v=0; if(cluster_u32(cfd,&v,1)){free(input);free(output);break;}
+            v=S; if(cluster_u32(cfd,&v,1)||cluster_io(cfd,output,(size_t)S*D*sizeof(float),1)){free(input);free(output);break;}
+            free(input);free(output);
+        }
+        if(cfd>=0)close(cfd);
+    }
+    close(fd); return 0;
+}
+#endif
 
 /* LOOKA: predice il top-K del router del layer `target` dallo stato h (residual stream),
  * usando la STESSA pipeline del routing vero (post_ln -> router -> sigmoid+bias, top-K).
@@ -3705,7 +3999,11 @@ static void layer_forward_rows(Model *m, Layer *l, int li, float *x, int S, int 
         la_predict(m,li+1,x,2);  /* two-step: shared-expert-corrected prediction */
     }
     for(int s=0;s<S;s++) rmsnorm(nrm+(int64_t)s*D, x+(int64_t)s*D, l->post_ln, D, c->eps);
-    if(l->sparse) moe(m,l,li,nrm,S,tmp,1); else dense_mlp(l,nrm,S,D,c->dense_inter,tmp);
+    if(l->sparse) moe(m,l,li,nrm,S,tmp,1);
+#if !defined(_WIN32)
+    else if(cluster_dense_owner(li)>=0) cluster_dense_mlp(m,li,nrm,S,tmp);
+#endif
+    else dense_mlp(l,nrm,S,D,c->dense_inter,tmp);
     for(int64_t j=0;j<(int64_t)S*D;j++) x[j]+=tmp[j];
 }
 static void layer_forward(Model *m, Layer *l, int li, float *x, int S, int pos_base, float *nrm, float *tmp){
@@ -5884,6 +6182,22 @@ int main(int argc, char **argv){
     int cap  = argc>1?atoi(argv[1]):64;
     int ebits= argc>2?atoi(argv[2]):8;
     int dbits= argc>3?atoi(argv[3]):ebits;
+#if !defined(_WIN32)
+    if(getenv("EXPERT_WORKER")){
+        int port=getenv("CLUSTER_WORKER_PORT")?atoi(getenv("CLUSTER_WORKER_PORT")):9100;
+        if(port<1||port>65535){fprintf(stderr,"CLUSTER_WORKER_PORT must be 1..65535\n");return 2;}
+        return cluster_worker_run(snap,port,ebits,dbits);
+    }
+    if(getenv("DENSE_WORKER")){
+        int port=getenv("DENSE_WORKER_PORT")?atoi(getenv("DENSE_WORKER_PORT")):9200;
+        int first=getenv("DENSE_WORKER_FIRST")?atoi(getenv("DENSE_WORKER_FIRST")):-1;
+        int last=getenv("DENSE_WORKER_LAST")?atoi(getenv("DENSE_WORKER_LAST")):-1;
+        if(port<1||port>65535||first<0||last<first){fprintf(stderr,"invalid dense worker port/range\n");return 2;}
+        return dense_worker_run(snap,port,first,last,cap,ebits,dbits);
+    }
+#else
+    if(getenv("EXPERT_WORKER")){ fprintf(stderr,"[CLUSTER] expert workers are not supported on Windows yet\n"); return 2; }
+#endif
     if(getenv("SERVE") && (kv_slot_count()<1 || kv_slot_count()>16)){
         fprintf(stderr,"KV_SLOTS must be between 1 and 16\n"); return 2;
     }
@@ -5938,7 +6252,15 @@ int main(int argc, char **argv){
 #endif
     printf("== GLM C engine (glm_moe_dsa), cache=%d experts/layer | experts@%d-bit dense@%d-bit | idot: " IDOT_KERNEL " ==\n", cap, ebits, dbits);
     g_mem_avail_boot = mem_available_gb();
+    #if !defined(_WIN32)
+    cluster_dense_init();
+    #endif
     Model m; double t0=now_s(); model_init(&m,snap,cap,ebits,dbits);
+#if !defined(_WIN32)
+    cluster_init();
+    atexit(cluster_close_all);
+    atexit(cluster_dense_close);
+#endif
     if(g_draft<0){
 #ifdef COLI_CUDA
         /* MTP is disabled under CUDA by default: cold (streaming) experts still

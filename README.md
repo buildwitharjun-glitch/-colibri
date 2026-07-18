@@ -50,6 +50,97 @@ A 744B Mixture-of-Experts model activates only ~40B parameters per token — and
 - the **dense part** (attention, shared experts, embeddings — ~17B params) stays **resident in RAM at int4** (~9.9 GB);
 - the **19,456 routed experts** (75 MoE layers × 256 experts + the MTP head, ~19 MB each at int4) live **on disk** (~370 GB) and are **streamed on demand**, with a per-layer LRU cache, an optional pinned hot-store, and the OS page cache as a free L2.
 
+### Local cluster mode
+
+The C engine can act as a coordinator while other Macs serve disk-backed
+experts. The coordinator still owns token generation, routing, and KV cache;
+each routed layer is sent as one batch-union RPC, so a token does not incur one
+network round trip per expert. Workers use the same quantized expert kernels as
+the single-box engine and keep one streamed expert slot per layer.
+
+Start the optional registration/discovery process on the coordinator:
+
+```bash
+cd c
+./coli cluster coordinator --host 0.0.0.0 --port 8765
+```
+
+On each worker, with the same converted model available locally:
+
+```bash
+./coli cluster worker --model /nvme/glm52_i4 --port 9100 \
+  --coordinator http://COORDINATOR:8765 --advertise-host WORKER_IP
+```
+
+Run inference on the coordinator. It discovers live expert workers before the
+large engine starts:
+
+```bash
+./coli serve --model /nvme/glm52_i4 \
+  --cluster-coordinator http://127.0.0.1:8765
+```
+
+For a static setup, skip discovery and provide `--cluster-workers
+HOST:PORT,...`. Cluster transport is disabled unless workers are configured,
+so existing single-machine runs retain their current execution path and output.
+
+The first dense-sharding seam offloads the model's contiguous dense MLP layers.
+The coordinator keeps attention and KV state local, while the worker owns only
+the gate/up/down tensors for its assigned range:
+
+```bash
+./coli cluster dense-worker --model /nvme/glm52_i4 \
+  --port 9200 --first 0 --last 2 \
+  --coordinator http://COORDINATOR:8765 --advertise-host WORKER_IP
+
+./coli serve --model /nvme/glm52_i4 \
+  --dense-shards WORKER_IP:9200:0:2
+```
+
+This is intentionally a narrow, testable activation pipeline. Full
+attention/KV layer ownership and tensor-parallel dense sharding are subsequent
+steps; they need explicit KV ownership and cross-node pipelining semantics.
+
+### Browser and mobile WebGPU workers
+
+The cluster coordinator also exposes a WebSocket worker path. Browser workers
+register their device type, precision, load, and expert ownership, while the
+coordinator's native TCP data port proxies the existing `COLIEX01` expert
+protocol to them. This keeps the C forward pass independent of browser APIs.
+
+Start the coordinator with its WebGPU data port (the default is `8766`):
+
+```bash
+./coli cluster coordinator --host 0.0.0.0 --port 8765 --data-port 8766
+```
+
+Build the web UI, open `/webgpu-worker.html` on an iPhone, iPad, Android device,
+or laptop, and connect it to:
+
+```text
+ws://COORDINATOR_IP:8765/v1/cluster/webgpu
+```
+
+Point the coordinator's inference process at the proxy:
+
+```bash
+./coli serve --model /nvme/glm52_i4 --cluster-workers COORDINATOR_IP:8766
+```
+
+The browser runtime currently uses f32 expert buffers and the model's gated
+SiLU FFN (`silu(W_gate x) * W_up x`, then `W_down`). Selected floating-point
+source experts can be exported with:
+
+```bash
+uv run python c/tools/export_webgpu_expert.py \
+  --source /path/to/source-checkpoint --output web/public \
+  --layer 0 --expert 0
+```
+
+The worker system is opt-in and intended for a trusted LAN in this first slice;
+TLS, authentication, and browser permission UX are still required before
+exposing it to the public internet.
+
 The engine is a single C file (`c/glm.c`) plus small headers. No BLAS, no Python at runtime, no GPU required (an opt-in CUDA tier for pinned experts exists — see below).
 
 ## What's implemented
